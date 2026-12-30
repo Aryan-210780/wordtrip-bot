@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">WordTrip AutoBot</string>
+    <string name="service_desc">100% Offline automated solver for Word Trip (dynamic wheel OCR, anagram burst swipe, and popup recovery).</string>
+</resources>
