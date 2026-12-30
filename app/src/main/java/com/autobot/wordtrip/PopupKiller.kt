@@ -43,7 +43,7 @@ object PopupKiller {
                 val cx = box.exactCenterX()
                 if (cy < minSafeY || cy > maxSafeY) continue
 
-                val up = line.text.trim().uppercase().replace(Regex("[^A-Z0-9 ]"), " ").replace(Regex("\s+"), " ").trim()
+                val up = line.text.trim().uppercase().replace(Regex("[^A-Z0-9 ]"), " ").replace(Regex("\\s+"), " ").trim()
                 if (up.isEmpty()) continue
                 if (up.any { it == '$' || it == '₹' }) continue
                 if (DANGER_WORDS.any { up.contains(it) }) continue
