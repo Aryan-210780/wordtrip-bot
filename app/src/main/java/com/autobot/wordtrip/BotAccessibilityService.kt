@@ -14,7 +14,6 @@ import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
-import android.util.DisplayMetrics
 import android.view.Display
 import android.view.Gravity
 import android.view.MotionEvent
@@ -29,6 +28,7 @@ import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
+import kotlin.math.hypot
 import kotlin.math.min
 
 class BotAccessibilityService : AccessibilityService() {
@@ -51,8 +51,12 @@ class BotAccessibilityService : AccessibilityService() {
     private var floatBtn: TextView? = null
     private var wakeLock: PowerManager.WakeLock? = null
 
+    @Volatile
     private var isBusy = false
+    @Volatile
     private var isRestarting = false
+    @Volatile
+    private var lastBusyMs = 0L
 
     // Level & anti-repeat state
     private var currentWheelSig = ""
@@ -64,9 +68,26 @@ class BotAccessibilityService : AccessibilityService() {
     private var confusionTried = false
     private var shuffleCount = 0
     private var nonWheelTries = 0
+    private var outsidePkgCount = 0
+    private var ocrMissCount = 0
     private var lastEmptyBoxCount = -1
     private var lastProgressMs = 0L
     private var levelStartMs = 0L
+
+    // Watchdog prevents permanent freeze if an OS callback or gesture drops
+    private val watchdog = object : Runnable {
+        override fun run() {
+            if (!isRunning) return
+            val now = System.currentTimeMillis()
+            if (isBusy && !isRestarting && lastBusyMs > 0L && (now - lastBusyMs) > 14_000L) {
+                isBusy = false
+                lastBusyMs = now
+                updateButton("■ RECOVER")
+                handler.postDelayed({ tick() }, 300)
+            }
+            handler.postDelayed(this, 3000L)
+        }
+    }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -76,7 +97,7 @@ class BotAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // Handled by deterministic polling loop
+        // Deterministic polling loop
     }
 
     override fun onInterrupt() {
@@ -93,7 +114,7 @@ class BotAccessibilityService : AccessibilityService() {
     private fun prefs() = getSharedPreferences("wt_prefs", Context.MODE_PRIVATE)
     private fun targetPkg() = prefs().getString("pkg", "in.playsimple.wordtrip")?.trim().orEmpty().ifEmpty { "in.playsimple.wordtrip" }
     private fun isFastMode() = prefs().getBoolean("fast_mode", true)
-    private fun autoRestart() = prefs().getBoolean("auto_restart", false) // Default OFF — never randomly force-stop!
+    private fun autoRestart() = prefs().getBoolean("auto_restart", false)
     private fun autoHint() = prefs().getBoolean("auto_hint", false)
 
     private fun getTriedSet(sig: String): HashSet<String> {
@@ -116,8 +137,8 @@ class BotAccessibilityService : AccessibilityService() {
         val btn = TextView(this).apply {
             text = "▶ START"
             setTextColor(Color.WHITE)
-            textSize = 13f
-            setPadding(28, 16, 28, 16)
+            textSize = 12.5f
+            setPadding(24, 14, 24, 14)
             setBackgroundResource(R.drawable.bg_pill_start)
             elevation = 10f
         }
@@ -129,8 +150,8 @@ class BotAccessibilityService : AccessibilityService() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = 24
-            y = 260
+            x = 20
+            y = 220
         }
 
         var dX = 0f
@@ -185,14 +206,20 @@ class BotAccessibilityService : AccessibilityService() {
         isRunning = true
         isBusy = false
         isRestarting = false
+        lastBusyMs = System.currentTimeMillis()
         triedBySig.clear()
         currentWheelSig = ""
         pendingSig = ""
         pendingSigCount = 0
+        outsidePkgCount = 0
+        nonWheelTries = 0
+        ocrMissCount = 0
         resetSearchCounters()
         acquireWakeLock()
         updateButton("■ SCAN...", true)
-        scheduleNext(350)
+        handler.removeCallbacks(watchdog)
+        handler.postDelayed(watchdog, 3000L)
+        scheduleNext(300)
     }
 
     fun stopBot() {
@@ -236,39 +263,62 @@ class BotAccessibilityService : AccessibilityService() {
         handler.postDelayed({ tick() }, delayMs)
     }
 
+    private fun markIdle(nextDelayMs: Long) {
+        isBusy = false
+        lastBusyMs = System.currentTimeMillis()
+        scheduleNext(nextDelayMs)
+    }
+
+    private fun isIgnoredSystemPkg(pkg: String): Boolean {
+        return pkg.isEmpty() ||
+            pkg == "com.android.systemui" ||
+            pkg == packageName ||
+            pkg.startsWith("com.coloros.") ||
+            pkg.startsWith("com.oppo.") ||
+            pkg.startsWith("com.oplus.") ||
+            pkg.startsWith("com.miui.") ||
+            pkg == "android"
+    }
+
     private fun tick() {
         if (!isRunning || isBusy || isRestarting) return
         isBusy = true
+        lastBusyMs = System.currentTimeMillis()
 
-        // 1. Check if we accidentally left the game (e.g. ad opened Play Store / browser)
-        val pkg = rootInActiveWindow?.packageName?.toString() ?: ""
+        // 1. Check if we accidentally left the game (require 2 consecutive ticks to avoid ColorOS flicker)
+        val pkg = try { rootInActiveWindow?.packageName?.toString() ?: "" } catch (_: Throwable) { "" }
         val target = targetPkg()
-        if (pkg.isNotEmpty() && pkg != target && pkg != "com.android.systemui" && pkg != packageName) {
-            updateButton("■ RETURN")
-            performGlobalAction(GLOBAL_ACTION_BACK)
-            handler.postDelayed({
-                if (isRunning) {
-                    launchTargetGame()
-                    isBusy = false
-                    scheduleNext(2200)
-                }
-            }, 600)
-            return
+        if (!isIgnoredSystemPkg(pkg) && pkg != target) {
+            outsidePkgCount++
+            if (outsidePkgCount >= 2) {
+                outsidePkgCount = 0
+                updateButton("■ RETURN")
+                performGlobalAction(GLOBAL_ACTION_BACK)
+                handler.postDelayed({
+                    if (isRunning) {
+                        launchTargetGame()
+                        markIdle(2200)
+                    }
+                }, 600)
+                return
+            }
+        } else {
+            outsidePkgCount = 0
         }
 
         if (!AnagramEngine.isLoaded) {
             updateButton("■ DICT...")
-            isBusy = false
-            scheduleNext(600)
+            markIdle(600)
             return
         }
 
         captureScreen { bmp ->
             if (bmp == null || !isRunning) {
-                isBusy = false
                 if (isRunning) {
                     updateButton("■ NO CAP")
-                    scheduleNext(1000)
+                    markIdle(1000)
+                } else {
+                    isBusy = false
                 }
                 return@captureScreen
             }
@@ -278,18 +328,26 @@ class BotAccessibilityService : AccessibilityService() {
 
     private fun captureScreen(cb: (Bitmap?) -> Unit) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            takeScreenshot(Display.DEFAULT_DISPLAY, mainExecutor, object : TakeScreenshotCallback {
-                override fun onSuccess(res: ScreenshotResult) {
-                    val hw = Bitmap.wrapHardwareBuffer(res.hardwareBuffer, res.colorSpace)
-                    res.hardwareBuffer.close()
-                    val soft = hw?.copy(Bitmap.Config.ARGB_8888, false)
-                    hw?.recycle()
-                    cb(soft)
-                }
-                override fun onFailure(errorCode: Int) {
-                    cb(null)
-                }
-            })
+            try {
+                takeScreenshot(Display.DEFAULT_DISPLAY, mainExecutor, object : TakeScreenshotCallback {
+                    override fun onSuccess(res: ScreenshotResult) {
+                        try {
+                            val hw = Bitmap.wrapHardwareBuffer(res.hardwareBuffer, res.colorSpace)
+                            res.hardwareBuffer.close()
+                            val soft = hw?.copy(Bitmap.Config.ARGB_8888, false)
+                            hw?.recycle()
+                            cb(soft)
+                        } catch (_: Throwable) {
+                            cb(null)
+                        }
+                    }
+                    override fun onFailure(errorCode: Int) {
+                        cb(null)
+                    }
+                })
+            } catch (_: Throwable) {
+                cb(null)
+            }
         } else {
             cb(ScreenCaptureService.captureBitmap())
         }
@@ -300,70 +358,98 @@ class BotAccessibilityService : AccessibilityService() {
         val h = bmp.height
 
         bgExec.execute {
-            val wheel = WheelDetector.detectWheel(bmp)
-            val blobs = if (wheel != null) WheelDetector.extractLetterBlobs(bmp, wheel) else emptyList()
+            try {
+                val wheel = WheelDetector.detectWheel(bmp)
+                val blobs = if (wheel != null) WheelDetector.extractLetterBlobs(bmp, wheel) else emptyList()
 
-            if (wheel == null || blobs.size < 3 || blobs.size > 10) {
-                handler.post { handleNonWheelScreen(bmp, w, h) }
-                return@execute
-            }
-
-            nonWheelTries = 0
-            if (levelStartMs == 0L) {
-                val now = System.currentTimeMillis()
-                levelStartMs = now
-                lastProgressMs = now
-            }
-
-            // Prepare upper board crop for revealed-letter OCR
-            val yStart = (h * 0.095f).toInt().coerceAtLeast(0)
-            val wheelTop = (wheel.cy - wheel.radius - h * 0.015f).toInt()
-            val yEnd = min(wheelTop, (h * 0.56f).toInt()).coerceAtMost(h)
-            val upperCrop = if (yEnd - yStart > 40) Bitmap.createBitmap(bmp, 0, yStart, w, yEnd - yStart) else null
-
-            // Run wheel blob OCR + upper board OCR concurrently
-            var upperText: Text? = null
-            var wheelTiles: List<WheelTile> = emptyList()
-            val pendingTasks = AtomicInteger(if (upperCrop != null) 2 else 1)
-
-            fun onAllOcrDone() {
-                if (!isRunning) {
-                    if (!bmp.isRecycled) bmp.recycle()
-                    isBusy = false
-                    return
-                }
-                bgExec.execute {
-                    val board = BoardScanner.scanBoard(bmp, wheel, upperText, yStart)
-                    if (!bmp.isRecycled) bmp.recycle()
+                if (wheel == null || blobs.size < 3 || blobs.size > 10) {
+                    val info = if (wheel == null) "W:0" else "B:${blobs.size}"
                     handler.post {
-                        if (isRunning) handleWheelAndBoard(wheelTiles, board, w, h)
-                        else isBusy = false
+                        updateButton("■ $info")
+                        handleNonWheelScreen(bmp, w, h)
+                    }
+                    return@execute
+                }
+
+                nonWheelTries = 0
+                if (levelStartMs == 0L) {
+                    val now = System.currentTimeMillis()
+                    levelStartMs = now
+                    lastProgressMs = now
+                }
+
+                // Upper board crop for revealed-letter OCR
+                val yStart = (h * 0.095f).toInt().coerceAtLeast(0)
+                val wheelTop = (wheel.cy - wheel.radius - h * 0.015f).toInt()
+                val yEnd = min(wheelTop, (h * 0.56f).toInt()).coerceAtMost(h)
+                val upperCrop = if (yEnd - yStart > 40) Bitmap.createBitmap(bmp, 0, yStart, w, yEnd - yStart) else null
+
+                var upperText: Text? = null
+                var wheelTiles: List<WheelTile> = emptyList()
+                val pendingTasks = AtomicInteger(if (upperCrop != null) 2 else 1)
+
+                fun onAllOcrDone() {
+                    if (!isRunning) {
+                        if (!bmp.isRecycled) bmp.recycle()
+                        isBusy = false
+                        return
+                    }
+                    bgExec.execute {
+                        try {
+                            val board = BoardScanner.scanBoard(bmp, wheel, upperText, yStart)
+                            if (!bmp.isRecycled) bmp.recycle()
+                            handler.post {
+                                if (isRunning) handleWheelAndBoard(wheelTiles, blobs.size, board, w, h)
+                                else isBusy = false
+                            }
+                        } catch (_: Throwable) {
+                            if (!bmp.isRecycled) bmp.recycle()
+                            handler.post {
+                                updateButton("■ ERR B")
+                                markIdle(900)
+                            }
+                        }
                     }
                 }
-            }
 
-            readBlobsConcurrently(bmp, blobs) { tiles ->
-                wheelTiles = tiles
-                if (pendingTasks.decrementAndGet() == 0) onAllOcrDone()
-            }
+                readBlobsWithFallback(bmp, wheel, blobs) { tiles ->
+                    wheelTiles = tiles
+                    if (pendingTasks.decrementAndGet() == 0) onAllOcrDone()
+                }
 
-            if (upperCrop != null) {
-                recognizer.process(InputImage.fromBitmap(upperCrop, 0))
-                    .addOnSuccessListener { upperText = it }
-                    .addOnCompleteListener {
-                        if (!upperCrop.isRecycled) upperCrop.recycle()
-                        if (pendingTasks.decrementAndGet() == 0) onAllOcrDone()
-                    }
+                if (upperCrop != null) {
+                    recognizer.process(InputImage.fromBitmap(upperCrop, 0))
+                        .addOnSuccessListener { upperText = it }
+                        .addOnCompleteListener {
+                            if (!upperCrop.isRecycled) upperCrop.recycle()
+                            if (pendingTasks.decrementAndGet() == 0) onAllOcrDone()
+                        }
+                }
+            } catch (_: Throwable) {
+                if (!bmp.isRecycled) bmp.recycle()
+                handler.post {
+                    updateButton("■ ERR F")
+                    markIdle(900)
+                }
             }
         }
     }
 
-    private fun readBlobsConcurrently(bmp: Bitmap, blobs: List<LetterBlob>, cb: (List<WheelTile>) -> Unit) {
+    private fun readBlobsWithFallback(
+        bmp: Bitmap,
+        wheel: WheelInfo,
+        blobs: List<LetterBlob>,
+        cb: (List<WheelTile>) -> Unit
+    ) {
         val results = arrayOfNulls<WheelTile>(blobs.size)
         val remaining = AtomicInteger(blobs.size)
 
         blobs.forEachIndexed { idx, blob ->
-            val crop = WheelDetector.cropCrispLetter(bmp, blob.box)
+            val crop = try { WheelDetector.cropCrispLetter(bmp, blob.box) } catch (_: Throwable) { null }
+            if (crop == null) {
+                if (remaining.decrementAndGet() == 0) finishBlobOcr(bmp, wheel, blobs, results, cb)
+                return@forEachIndexed
+            }
             recognizer.process(InputImage.fromBitmap(crop, 0))
                 .addOnSuccessListener { text ->
                     val ch = WheelDetector.cleanOcrChar(text.text)
@@ -374,18 +460,83 @@ class BotAccessibilityService : AccessibilityService() {
                 .addOnCompleteListener {
                     if (!crop.isRecycled) crop.recycle()
                     if (remaining.decrementAndGet() == 0) {
-                        cb(results.filterNotNull())
+                        finishBlobOcr(bmp, wheel, blobs, results, cb)
                     }
                 }
         }
     }
 
-    private fun handleWheelAndBoard(tiles: List<WheelTile>, board: BoardState, w: Int, h: Int) {
-        if (tiles.size < 3) {
-            isBusy = false
-            scheduleNext(800)
+    private fun finishBlobOcr(
+        bmp: Bitmap,
+        wheel: WheelInfo,
+        blobs: List<LetterBlob>,
+        results: Array<WheelTile?>,
+        cb: (List<WheelTile>) -> Unit
+    ) {
+        val missingIndices = blobs.indices.filter { results[it] == null }
+        if (missingIndices.isEmpty()) {
+            cb(results.filterNotNull())
             return
         }
+
+        // Fallback: OCR the entire binarized wheel and match nearest symbol/element to missing blobs
+        bgExec.execute {
+            val triple = try { WheelDetector.cropBinarizedWheel(bmp, wheel) } catch (_: Throwable) { null }
+            if (triple == null) {
+                cb(results.filterNotNull())
+                return@execute
+            }
+            val (wCrop, ox, oy) = triple
+            recognizer.process(InputImage.fromBitmap(wCrop, 0))
+                .addOnSuccessListener { text ->
+                    val elems = ArrayList<Triple<Char, Float, Float>>()
+                    for (block in text.textBlocks) {
+                        for (line in block.lines) {
+                            for (el in line.elements) {
+                                val box = el.boundingBox ?: continue
+                                val raw = el.text.trim().uppercase()
+                                if (raw.length == 1) {
+                                    val ch = WheelDetector.cleanOcrChar(raw)
+                                    if (ch != null) elems.add(Triple(ch, ox + box.exactCenterX(), oy + box.exactCenterY()))
+                                } else {
+                                    for (sym in el.symbols) {
+                                        val sbox = sym.boundingBox ?: continue
+                                        val ch = WheelDetector.cleanOcrChar(sym.text)
+                                        if (ch != null) elems.add(Triple(ch, ox + sbox.exactCenterX(), oy + sbox.exactCenterY()))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    val maxDist = wheel.radius * 0.45f
+                    for (mi in missingIndices) {
+                        val b = blobs[mi]
+                        val best = elems.minByOrNull { hypot((it.second - b.cx).toDouble(), (it.third - b.cy).toDouble()) }
+                        if (best != null && hypot((best.second - b.cx).toDouble(), (best.third - b.cy).toDouble()) <= maxDist) {
+                            results[mi] = WheelTile(mi, best.first, b.cx, b.cy)
+                        }
+                    }
+                }
+                .addOnCompleteListener {
+                    if (!wCrop.isRecycled) wCrop.recycle()
+                    cb(results.filterNotNull())
+                }
+        }
+    }
+
+    private fun handleWheelAndBoard(tiles: List<WheelTile>, blobCount: Int, board: BoardState, w: Int, h: Int) {
+        if (tiles.size < 3) {
+            ocrMissCount++
+            updateButton("■ B:$blobCount OCR:${tiles.size}")
+            if (ocrMissCount >= 2) {
+                ocrMissCount = 0
+                tap(w * 0.095f, h * 0.585f) { markIdle(950) }
+            } else {
+                markIdle(700)
+            }
+            return
+        }
+        ocrMissCount = 0
 
         val sig = tiles.map { it.letter }.sorted().joinToString("")
         val now = System.currentTimeMillis()
@@ -409,9 +560,8 @@ class BotAccessibilityService : AccessibilityService() {
                 pendingSigCount = 0
                 resetSearchCounters()
             } else {
-                // Single-frame flicker — wait briefly and re-scan instead of repeating words!
-                isBusy = false
-                scheduleNext(450)
+                updateButton("■ CHK $sig")
+                markIdle(450)
                 return
             }
         } else {
@@ -424,7 +574,6 @@ class BotAccessibilityService : AccessibilityService() {
             if (lastEmptyBoxCount == -1 || board.emptyBoxCount < lastEmptyBoxCount) {
                 lastEmptyBoxCount = board.emptyBoxCount
                 lastProgressMs = now
-                // If a new word filled in, reset tier to 1 so common words matching remaining lengths run first
                 if (currentTier > 1 && !ignoreBoardFilter) currentTier = 1
             }
         }
@@ -432,11 +581,9 @@ class BotAccessibilityService : AccessibilityService() {
         val tried = getTriedSet(currentWheelSig)
         val stallMs = now - lastProgressMs
 
-        // If board has 0 empty boxes and we already tried words, wait briefly for level-complete animation
         if (board.emptyBoxCount == 0 && tried.isNotEmpty() && stallMs < 4000L) {
             updateButton("■ DONE?")
-            isBusy = false
-            scheduleNext(800)
+            markIdle(800)
             return
         }
 
@@ -445,7 +592,7 @@ class BotAccessibilityService : AccessibilityService() {
         val slots = if (useBoard) board.slots else emptyList()
         val lenTag = if (allowedLens.isNotEmpty()) allowedLens.sorted().joinToString(",") else "ALL"
 
-        // Tier 1 (Common 20k) -> Tier 2 (Full 172k) strictly filtered by board lengths & patterns
+        // Tier 1 (Common 20k) -> Tier 2 (Full 172k)
         while (currentTier <= 2) {
             val words = AnagramEngine.findWords(
                 tiles = tiles,
@@ -455,7 +602,7 @@ class BotAccessibilityService : AccessibilityService() {
                 alreadyTried = tried
             )
             if (words.isNotEmpty()) {
-                val batchSize = if (isFastMode()) 24 else 18
+                val batchSize = if (isFastMode()) 16 else 12
                 val batch = words.take(batchSize)
                 batch.forEach { tried.add(it.word) }
                 val tag = if (currentTier == 1) "C" else "F"
@@ -478,14 +625,13 @@ class BotAccessibilityService : AccessibilityService() {
             }
         }
 
-        // Recovery B: If board filter was active, relax it once in case a box wasn't detected
+        // Recovery B: If board filter was active, relax it once
         if (board.reliable && !ignoreBoardFilter) {
             ignoreBoardFilter = true
             currentTier = 1
             confusionTried = false
             updateButton("■ ALL LEN")
-            isBusy = false
-            scheduleNext(250)
+            markIdle(250)
             return
         }
 
@@ -496,34 +642,28 @@ class BotAccessibilityService : AccessibilityService() {
             confusionTried = false
             ignoreBoardFilter = false
             updateButton("■ SHUFFLE")
-            tap(w * 0.095f, h * 0.585f) {
-                isBusy = false
-                scheduleNext(950)
-            }
+            tap(w * 0.095f, h * 0.585f) { markIdle(950) }
             return
         }
 
-        // Recovery D: Optional Hint tap (only if user enabled it)
+        // Recovery D: Optional Hint tap
         if (autoHint() && stallMs < 160_000L) {
             updateButton("■ HINT")
             tap(w * 0.905f, h * 0.585f) {
                 currentTier = 1
                 ignoreBoardFilter = false
-                isBusy = false
-                scheduleNext(1400)
+                markIdle(1400)
             }
             return
         }
 
-        // Recovery E: Only force-stop if user explicitly enabled it AND stuck with zero progress for 3+ minutes
+        // Recovery E: Only force-stop if user explicitly enabled it AND stuck 3+ min
         if (autoRestart() && stallMs >= 180_000L) {
             updateButton("■ RESTART")
             closeAndReopenGame()
         } else {
-            // Stay calm, wait and check again (maybe a reward/popup is settling or user will tap hint)
             updateButton("■ WAIT (${stallMs / 1000}s)")
-            isBusy = false
-            scheduleNext(2500)
+            markIdle(2500)
         }
     }
 
@@ -561,7 +701,7 @@ class BotAccessibilityService : AccessibilityService() {
             val hits = AnagramEngine.findWords(mod, tier = 1, allowedLengths = allowedLens, slots = slots, alreadyTried = seen)
             for (h in hits) {
                 if (seen.add(h.word)) out.add(h)
-                if (out.size >= 18) return out
+                if (out.size >= 16) return out
             }
         }
         return out
@@ -569,24 +709,27 @@ class BotAccessibilityService : AccessibilityService() {
 
     private fun executeWordPaths(paths: List<WordPath>, index: Int) {
         if (!isRunning) { isBusy = false; return }
+        lastBusyMs = System.currentTimeMillis()
         if (index >= paths.size) {
-            isBusy = false
-            scheduleNext(if (isFastMode()) 650L else 1050L)
+            markIdle(if (isFastMode()) 750L else 1100L)
             return
         }
         val wp = paths[index]
         val fast = isFastMode()
-        val perHop = if (fast) 52L else 85L
-        val dur = (wp.tiles.size * perHop).coerceIn(if (fast) 140L else 220L, if (fast) 440L else 650L)
-        val gap = if (fast) 42L else 85L
+        // Reliable Unity/60Hz swipe speed (95ms/letter fast, 135ms/letter safe)
+        val perHop = if (fast) 95L else 135L
+        val dur = (wp.tiles.size * perHop).coerceIn(if (fast) 260L else 360L, if (fast) 780L else 1050L)
+        val gap = if (fast) 85L else 130L
 
-        multiSwipe(wp.tiles, dur) {
+        updateButton("■ ${wp.word} (${index + 1}/${paths.size})")
+        multiSwipe(wp.tiles, dur) { ok ->
+            if (!ok) updateButton("■ SWP FAIL")
             handler.postDelayed({ executeWordPaths(paths, index + 1) }, gap)
         }
     }
 
-    private fun multiSwipe(tiles: List<WheelTile>, durationMs: Long, onDone: () -> Unit) {
-        if (tiles.size < 2) { onDone(); return }
+    private fun multiSwipe(tiles: List<WheelTile>, durationMs: Long, onDone: (Boolean) -> Unit) {
+        if (tiles.size < 2) { onDone(false); return }
         val path = Path().apply {
             moveTo(tiles[0].x, tiles[0].y)
             for (i in 1 until tiles.size) {
@@ -596,38 +739,46 @@ class BotAccessibilityService : AccessibilityService() {
         val gesture = GestureDescription.Builder()
             .addStroke(GestureDescription.StrokeDescription(path, 0, durationMs))
             .build()
-        dispatchGesture(gesture, object : GestureResultCallback() {
-            override fun onCompleted(g: GestureDescription?) = onDone()
-            override fun onCancelled(g: GestureDescription?) = onDone()
-        }, null)
+        val dispatched = try {
+            dispatchGesture(gesture, object : GestureResultCallback() {
+                override fun onCompleted(g: GestureDescription?) = onDone(true)
+                override fun onCancelled(g: GestureDescription?) = onDone(false)
+            }, handler)
+        } catch (_: Throwable) {
+            false
+        }
+        if (!dispatched) {
+            onDone(false)
+        }
     }
 
     private fun tap(x: Float, y: Float, onDone: () -> Unit) {
+        lastBusyMs = System.currentTimeMillis()
         val path = Path().apply { moveTo(x, y) }
         val gesture = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(path, 0, 60L))
+            .addStroke(GestureDescription.StrokeDescription(path, 0, 70L))
             .build()
-        dispatchGesture(gesture, object : GestureResultCallback() {
-            override fun onCompleted(g: GestureDescription?) = onDone()
-            override fun onCancelled(g: GestureDescription?) = onDone()
-        }, null)
+        val dispatched = try {
+            dispatchGesture(gesture, object : GestureResultCallback() {
+                override fun onCompleted(g: GestureDescription?) = onDone()
+                override fun onCancelled(g: GestureDescription?) = onDone()
+            }, handler)
+        } catch (_: Throwable) {
+            false
+        }
+        if (!dispatched) onDone()
     }
 
     private fun handleNonWheelScreen(bmp: Bitmap, w: Int, h: Int) {
-        // 1. Check Accessibility Node Tree for image-only Close/X buttons
-        val nodeBtn = PopupKiller.findCloseNode(rootInActiveWindow, w, h)
+        val nodeBtn = try { PopupKiller.findCloseNode(rootInActiveWindow, w, h) } catch (_: Throwable) { null }
         if (nodeBtn != null) {
             if (!bmp.isRecycled) bmp.recycle()
             nonWheelTries = 0
             updateButton("■ CLOSE X")
-            tap(nodeBtn.x, nodeBtn.y) {
-                isBusy = false
-                scheduleNext(1000)
-            }
+            tap(nodeBtn.x, nodeBtn.y) { markIdle(1000) }
             return
         }
 
-        // 2. Run OCR for safe text buttons (NEXT, CLAIM, NO THANKS, CONTINUE, PLAY, OK)
         val img = InputImage.fromBitmap(bmp, 0)
         recognizer.process(img)
             .addOnSuccessListener { text ->
@@ -638,42 +789,28 @@ class BotAccessibilityService : AccessibilityService() {
                 if (btn != null) {
                     nonWheelTries = 0
                     updateButton("■ ${btn.label.take(8)}")
-                    tap(btn.x, btn.y) {
-                        isBusy = false
-                        scheduleNext(1300)
-                    }
+                    tap(btn.x, btn.y) { markIdle(1300) }
                     return@addOnSuccessListener
                 }
 
-                // 3. Patient escalating recovery on unknown popup / splash / ad
                 nonWheelTries++
                 when {
                     nonWheelTries in 1..3 -> {
                         updateButton("■ WAIT...")
-                        isBusy = false
-                        scheduleNext(1400)
+                        markIdle(1400)
                     }
                     nonWheelTries == 4 || nonWheelTries == 7 || nonWheelTries == 10 -> {
                         updateButton("■ BACK")
                         performGlobalAction(GLOBAL_ACTION_BACK)
-                        isBusy = false
-                        scheduleNext(1500)
+                        markIdle(1500)
                     }
                     nonWheelTries == 5 || nonWheelTries == 8 -> {
-                        // Common popup top-right X (avoiding top status bar & settings gear)
                         updateButton("■ TAP X")
-                        tap(w * 0.88f, h * 0.16f) {
-                            isBusy = false
-                            scheduleNext(1500)
-                        }
+                        tap(w * 0.88f, h * 0.16f) { markIdle(1500) }
                     }
                     nonWheelTries == 6 || nonWheelTries == 9 -> {
-                        // Tap center-top or slightly lower-right X used by some dialogs
                         updateButton("■ TAP X2")
-                        tap(w * 0.84f, h * 0.24f) {
-                            isBusy = false
-                            scheduleNext(1500)
-                        }
+                        tap(w * 0.84f, h * 0.24f) { markIdle(1500) }
                     }
                     nonWheelTries >= 14 && autoRestart() -> {
                         nonWheelTries = 0
@@ -681,15 +818,13 @@ class BotAccessibilityService : AccessibilityService() {
                     }
                     else -> {
                         updateButton("■ POPUP?")
-                        isBusy = false
-                        scheduleNext(2000)
+                        markIdle(2000)
                     }
                 }
             }
             .addOnFailureListener {
                 if (!bmp.isRecycled) bmp.recycle()
-                isBusy = false
-                scheduleNext(1000)
+                markIdle(1000)
             }
     }
 
@@ -748,8 +883,7 @@ class BotAccessibilityService : AccessibilityService() {
         launchTargetGame()
         handler.postDelayed({
             isRestarting = false
-            isBusy = false
-            if (isRunning) scheduleNext(3500)
+            markIdle(3500)
         }, 2500)
     }
 

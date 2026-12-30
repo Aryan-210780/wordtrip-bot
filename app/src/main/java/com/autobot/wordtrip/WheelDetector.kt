@@ -300,19 +300,13 @@ object WheelDetector {
      * so ML Kit reads it accurately without word autocorrection.
      */
     fun cropCrispLetter(bmp: Bitmap, box: Rect): Bitmap {
-        val pad = max(14, (max(box.width(), box.height()) * 0.45f).toInt())
-        val x0 = (box.left - pad / 3).coerceAtLeast(0)
-        val y0 = (box.top - pad / 3).coerceAtLeast(0)
-        val x1 = (box.right + pad / 3).coerceAtMost(bmp.width)
-        val y1 = (box.bottom + pad / 3).coerceAtMost(bmp.height)
+        val margin = max(4, (max(box.width(), box.height()) * 0.12f).toInt())
+        val x0 = (box.left - margin).coerceAtLeast(0)
+        val y0 = (box.top - margin).coerceAtLeast(0)
+        val x1 = (box.right + margin).coerceAtMost(bmp.width)
+        val y1 = (box.bottom + margin).coerceAtMost(bmp.height)
         val cw = (x1 - x0).coerceAtLeast(4)
         val ch = (y1 - y0).coerceAtLeast(4)
-
-        val outW = cw + pad * 2
-        val outH = ch + pad * 2
-        val out = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(out)
-        canvas.drawColor(Color.WHITE)
 
         val src = IntArray(cw * ch)
         bmp.getPixels(src, 0, cw, x0, y0, cw, ch)
@@ -324,12 +318,67 @@ object WheelDetector {
             val b = p and 0xFF
             val lum = (0.299 * r + 0.587 * g + 0.114 * b).toInt()
             val sat = max(r, max(g, b)) - min(r, min(g, b))
-            dst[i] = if (lum < 115 && sat < 80) Color.BLACK else Color.WHITE
+            dst[i] = if (lum < 120 && sat < 85) Color.BLACK else Color.WHITE
         }
         val bin = Bitmap.createBitmap(dst, cw, ch, Bitmap.Config.ARGB_8888)
-        canvas.drawBitmap(bin, pad.toFloat(), pad.toFloat(), Paint(Paint.FILTER_BITMAP_FLAG))
+
+        // Scale letter to ~110px tall so ML Kit never drops tiny single-char crops
+        val targetH = 110f
+        val scale = (targetH / ch).coerceIn(1.0f, 4.0f)
+        val sw = (cw * scale).toInt().coerceAtLeast(16)
+        val sh = (ch * scale).toInt().coerceAtLeast(16)
+        val scaled = Bitmap.createScaledBitmap(bin, sw, sh, true)
         bin.recycle()
+
+        val pad = 36
+        val out = Bitmap.createBitmap(sw + pad * 2, sh + pad * 2, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(out)
+        canvas.drawColor(Color.WHITE)
+        canvas.drawBitmap(scaled, pad.toFloat(), pad.toFloat(), Paint(Paint.FILTER_BITMAP_FLAG))
+        scaled.recycle()
         return out
+    }
+
+    /**
+     * Binarized crop of the entire wheel (with top-left offset) used as ML Kit fallback
+     * if any individual letter blob returned empty OCR.
+     */
+    fun cropBinarizedWheel(bmp: Bitmap, wheel: WheelInfo): Triple<Bitmap, Int, Int>? {
+        val r = wheel.radius
+        val x0 = (wheel.cx - r).toInt().coerceAtLeast(0)
+        val y0 = (wheel.cy - r).toInt().coerceAtLeast(0)
+        val x1 = (wheel.cx + r).toInt().coerceAtMost(bmp.width)
+        val y1 = (wheel.cy + r).toInt().coerceAtMost(bmp.height)
+        val cw = x1 - x0
+        val ch = y1 - y0
+        if (cw < 40 || ch < 40) return null
+
+        val src = IntArray(cw * ch)
+        bmp.getPixels(src, 0, cw, x0, y0, cw, ch)
+        val dst = IntArray(cw * ch)
+        val cxL = wheel.cx - x0
+        val cyL = wheel.cy - y0
+        val rSq = (r * 0.90f) * (r * 0.90f)
+        for (y in 0 until ch) {
+            val dy = y - cyL
+            val off = y * cw
+            for (x in 0 until cw) {
+                val dx = x - cxL
+                if (dx * dx + dy * dy > rSq) {
+                    dst[off + x] = Color.WHITE
+                    continue
+                }
+                val p = src[off + x]
+                val pr = (p shr 16) and 0xFF
+                val pg = (p shr 8) and 0xFF
+                val pb = p and 0xFF
+                val lum = (0.299 * pr + 0.587 * pg + 0.114 * pb).toInt()
+                val sat = max(pr, max(pg, pb)) - min(pr, min(pg, pb))
+                dst[off + x] = if (lum < 120 && sat < 85) Color.BLACK else Color.WHITE
+            }
+        }
+        val out = Bitmap.createBitmap(dst, cw, ch, Bitmap.Config.ARGB_8888)
+        return Triple(out, x0, y0)
     }
 
     fun cleanOcrChar(raw: String): Char? {
