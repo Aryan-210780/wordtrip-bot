@@ -285,7 +285,7 @@ object WheelDetector {
             val medD = dists[dists.size / 2]
             val filtered = blobs.filter { b ->
                 val d = hypot((b.cx - wheel.cx).toDouble(), (b.cy - wheel.cy).toDouble()).toFloat()
-                b.box.height() in (medH * 0.65f)..(medH * 1.38f) && d in (medD * 0.62f)..(medD * 1.38f)
+                b.box.height().toFloat() in (medH * 0.65f)..(medH * 1.38f) && d in (medD * 0.62f)..(medD * 1.38f)
             }
             if (filtered.size >= 3) {
                 return filtered.sortedBy { it.angle }
