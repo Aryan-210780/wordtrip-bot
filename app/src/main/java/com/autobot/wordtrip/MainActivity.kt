@@ -45,7 +45,7 @@ class MainActivity : AppCompatActivity() {
         val prefs = getSharedPreferences("wt_prefs", Context.MODE_PRIVATE)
         etPackage.setText(prefs.getString("pkg", "in.playsimple.wordtrip"))
         cbFastMode.isChecked = prefs.getBoolean("fast_mode", true)
-        cbAutoRestart.isChecked = prefs.getBoolean("auto_restart", true)
+        cbAutoRestart.isChecked = prefs.getBoolean("auto_restart", false)
         cbAutoHint.isChecked = prefs.getBoolean("auto_hint", false)
 
         findViewById<Button>(R.id.btnAccessibility).setOnClickListener {

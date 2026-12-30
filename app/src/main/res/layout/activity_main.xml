@@ -22,7 +22,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginBottom="14dp"
-            android:text="v1.0 • 100% Offline • Dynamic Wheel &amp; Popup Killer"
+            android:text="v2.0 • Smart Board Vision • Zero Repeat"
             android:textColor="#475569"
             android:textSize="12sp" />
 
@@ -91,8 +91,8 @@
                 android:id="@+id/cbAutoRestart"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:checked="true"
-                android:text="Auto Force-Stop &amp; Restart if stuck"
+                android:checked="false"
+                android:text="Auto Force-Stop &amp; Restart (only if stuck 3+ min)"
                 android:textColor="#0F172A"
                 android:textSize="13sp" />
 

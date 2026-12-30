@@ -80,15 +80,15 @@ object AnagramEngine {
     }
 
     /**
-     * Generates valid words from the wheel tiles (handles duplicate letters like two E's).
-     * Tier 1: Common English words (ordered by rank/length).
-     * Tier 2: Full dictionary words (ordered longest first).
+     * Generates valid words from wheel tiles strictly matching [allowedLengths] (when non-empty).
+     * If [slots] provide revealed-letter patterns (e.g. "P??Y"), strictly matches those when all open
+     * slots of that length have known letters, and prioritizes pattern matches first.
      */
     fun findWords(
         tiles: List<WheelTile>,
         tier: Int,
-        minLen: Int = 3,
-        maxLen: Int = tiles.size.coerceAtMost(10),
+        allowedLengths: Set<Int> = emptySet(),
+        slots: List<BoardSlot> = emptyList(),
         alreadyTried: Set<String> = emptySet()
     ): List<WordPath> {
         if (!isLoaded || tiles.size < 3) return emptyList()
@@ -98,26 +98,52 @@ object AnagramEngine {
             if (idx in 0..25) avail[idx]++
         }
 
+        val maxTileLen = tiles.size.coerceAtMost(10)
+        val lengthsToScan = if (allowedLengths.isNotEmpty()) {
+            allowedLengths.filter { it in 3..maxTileLen }.sortedDescending()
+        } else {
+            (maxTileLen downTo 3).toList()
+        }
+
         val buckets = if (tier == 1) commonByLen else fullByLen
-        val out = ArrayList<WordPath>(64)
+        val prioritized = ArrayList<WordPath>(32)
+        val normal = ArrayList<WordPath>(64)
         val scratch = IntArray(26)
 
-        // Longer words first (clears main puzzle rows fastest)
-        for (len in maxLen downTo minLen.coerceAtLeast(3)) {
-            if (len > 10) continue
+        val slotsByLen = slots.groupBy { it.length }
+
+        for (len in lengthsToScan) {
             val list = buckets[len]
+            val lenSlots = slotsByLen[len].orEmpty()
+            val constrainedPatterns = lenSlots.map { it.pattern }.filter { p -> p.any { it != '?' } }
+            val hasWildcardSlot = lenSlots.any { s -> s.pattern.all { it == '?' } } || lenSlots.isEmpty()
+
             for (i in 0 until list.size) {
                 val w = list[i]
                 if (w in alreadyTried) continue
-                if (canBuild(w, avail, scratch)) {
-                    val path = mapWordToTiles(w, tiles)
-                    if (path != null) {
-                        out.add(WordPath(w, path, tier == 1))
-                    }
+                if (!canBuild(w, avail, scratch)) continue
+
+                val matchesConstrained = constrainedPatterns.any { pat -> matchesPattern(w, pat) }
+                if (!matchesConstrained && !hasWildcardSlot) {
+                    continue
                 }
+
+                val path = mapWordToTiles(w, tiles) ?: continue
+                val wp = WordPath(w, path, tier == 1)
+                if (matchesConstrained) prioritized.add(wp) else normal.add(wp)
             }
         }
-        return out
+        prioritized.addAll(normal)
+        return prioritized
+    }
+
+    private fun matchesPattern(word: String, pattern: String): Boolean {
+        if (word.length != pattern.length) return false
+        for (i in word.indices) {
+            val pc = pattern[i]
+            if (pc != '?' && pc != word[i]) return false
+        }
+        return true
     }
 
     private fun canBuild(word: String, avail: IntArray, scratch: IntArray): Boolean {

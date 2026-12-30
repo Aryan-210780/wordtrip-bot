@@ -18,17 +18,18 @@ import android.util.DisplayMetrics
 import android.view.Display
 import android.view.Gravity
 import android.view.MotionEvent
-import android.view.View
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.TextView
 import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.Text
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
+import kotlin.math.min
 
 class BotAccessibilityService : AccessibilityService() {
 
@@ -53,15 +54,19 @@ class BotAccessibilityService : AccessibilityService() {
     private var isBusy = false
     private var isRestarting = false
 
-    // Level state
-    private var lastWheelSig = ""
-    private var triedWords = HashSet<String>()
+    // Level & anti-repeat state
+    private var currentWheelSig = ""
+    private var pendingSig = ""
+    private var pendingSigCount = 0
+    private val triedBySig = LinkedHashMap<String, HashSet<String>>() // LRU up to 8 signatures
     private var currentTier = 1
+    private var ignoreBoardFilter = false
     private var confusionTried = false
     private var shuffleCount = 0
     private var nonWheelTries = 0
+    private var lastEmptyBoxCount = -1
+    private var lastProgressMs = 0L
     private var levelStartMs = 0L
-    private var levelsDone = 0
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -88,14 +93,22 @@ class BotAccessibilityService : AccessibilityService() {
     private fun prefs() = getSharedPreferences("wt_prefs", Context.MODE_PRIVATE)
     private fun targetPkg() = prefs().getString("pkg", "in.playsimple.wordtrip")?.trim().orEmpty().ifEmpty { "in.playsimple.wordtrip" }
     private fun isFastMode() = prefs().getBoolean("fast_mode", true)
-    private fun autoRestart() = prefs().getBoolean("auto_restart", true)
+    private fun autoRestart() = prefs().getBoolean("auto_restart", false) // Default OFF — never randomly force-stop!
     private fun autoHint() = prefs().getBoolean("auto_hint", false)
 
-    private fun screenSize(): Pair<Int, Int> {
-        val dm = DisplayMetrics()
-        @Suppress("DEPRECATION")
-        (getSystemService(WINDOW_SERVICE) as WindowManager).defaultDisplay.getRealMetrics(dm)
-        return dm.widthPixels to dm.heightPixels
+    private fun getTriedSet(sig: String): HashSet<String> {
+        val existing = triedBySig.remove(sig)
+        if (existing != null) {
+            triedBySig[sig] = existing
+            return existing
+        }
+        val created = HashSet<String>()
+        triedBySig[sig] = created
+        if (triedBySig.size > 8) {
+            val oldest = triedBySig.keys.firstOrNull()
+            if (oldest != null) triedBySig.remove(oldest)
+        }
+        return created
     }
 
     private fun setupFloatingButton() {
@@ -172,7 +185,11 @@ class BotAccessibilityService : AccessibilityService() {
         isRunning = true
         isBusy = false
         isRestarting = false
-        resetLevelState()
+        triedBySig.clear()
+        currentWheelSig = ""
+        pendingSig = ""
+        pendingSigCount = 0
+        resetSearchCounters()
         acquireWakeLock()
         updateButton("■ SCAN...", true)
         scheduleNext(350)
@@ -187,13 +204,15 @@ class BotAccessibilityService : AccessibilityService() {
         updateButton("▶ START", false)
     }
 
-    private fun resetLevelState() {
-        lastWheelSig = ""
-        triedWords.clear()
+    private fun resetSearchCounters() {
         currentTier = 1
+        ignoreBoardFilter = false
         confusionTried = false
         shuffleCount = 0
-        levelStartMs = System.currentTimeMillis()
+        lastEmptyBoxCount = -1
+        val now = System.currentTimeMillis()
+        levelStartMs = now
+        lastProgressMs = now
     }
 
     private fun acquireWakeLock() {
@@ -289,25 +308,63 @@ class BotAccessibilityService : AccessibilityService() {
                 return@execute
             }
 
-            // Wheel found! Read each isolated letter blob via ML Kit
             nonWheelTries = 0
-            if (levelStartMs == 0L) levelStartMs = System.currentTimeMillis()
-            readBlobsSequentially(bmp, blobs) { tiles ->
-                if (!bmp.isRecycled) bmp.recycle()
-                if (!isRunning) { isBusy = false; return@readBlobsSequentially }
-                handleWheelTiles(tiles, wheel, w, h)
+            if (levelStartMs == 0L) {
+                val now = System.currentTimeMillis()
+                levelStartMs = now
+                lastProgressMs = now
+            }
+
+            // Prepare upper board crop for revealed-letter OCR
+            val yStart = (h * 0.095f).toInt().coerceAtLeast(0)
+            val wheelTop = (wheel.cy - wheel.radius - h * 0.015f).toInt()
+            val yEnd = min(wheelTop, (h * 0.56f).toInt()).coerceAtMost(h)
+            val upperCrop = if (yEnd - yStart > 40) Bitmap.createBitmap(bmp, 0, yStart, w, yEnd - yStart) else null
+
+            // Run wheel blob OCR + upper board OCR concurrently
+            var upperText: Text? = null
+            var wheelTiles: List<WheelTile> = emptyList()
+            val pendingTasks = AtomicInteger(if (upperCrop != null) 2 else 1)
+
+            fun onAllOcrDone() {
+                if (!isRunning) {
+                    if (!bmp.isRecycled) bmp.recycle()
+                    isBusy = false
+                    return
+                }
+                bgExec.execute {
+                    val board = BoardScanner.scanBoard(bmp, wheel, upperText, yStart)
+                    if (!bmp.isRecycled) bmp.recycle()
+                    handler.post {
+                        if (isRunning) handleWheelAndBoard(wheelTiles, board, w, h)
+                        else isBusy = false
+                    }
+                }
+            }
+
+            readBlobsConcurrently(bmp, blobs) { tiles ->
+                wheelTiles = tiles
+                if (pendingTasks.decrementAndGet() == 0) onAllOcrDone()
+            }
+
+            if (upperCrop != null) {
+                recognizer.process(InputImage.fromBitmap(upperCrop, 0))
+                    .addOnSuccessListener { upperText = it }
+                    .addOnCompleteListener {
+                        if (!upperCrop.isRecycled) upperCrop.recycle()
+                        if (pendingTasks.decrementAndGet() == 0) onAllOcrDone()
+                    }
             }
         }
     }
 
-    private fun readBlobsSequentially(bmp: Bitmap, blobs: List<LetterBlob>, cb: (List<WheelTile>) -> Unit) {
+    private fun readBlobsConcurrently(bmp: Bitmap, blobs: List<LetterBlob>, cb: (List<WheelTile>) -> Unit) {
         val results = arrayOfNulls<WheelTile>(blobs.size)
         val remaining = AtomicInteger(blobs.size)
 
         blobs.forEachIndexed { idx, blob ->
             val crop = WheelDetector.cropCrispLetter(bmp, blob.box)
-            val img = InputImage.fromBitmap(crop, 0)
-            recognizer.process(img)
+            recognizer.process(InputImage.fromBitmap(crop, 0))
                 .addOnSuccessListener { text ->
                     val ch = WheelDetector.cleanOcrChar(text.text)
                     if (ch != null) {
@@ -317,142 +374,211 @@ class BotAccessibilityService : AccessibilityService() {
                 .addOnCompleteListener {
                     if (!crop.isRecycled) crop.recycle()
                     if (remaining.decrementAndGet() == 0) {
-                        handler.post { cb(results.filterNotNull()) }
+                        cb(results.filterNotNull())
                     }
                 }
         }
     }
 
-    private fun handleWheelTiles(tiles: List<WheelTile>, wheel: WheelInfo, w: Int, h: Int) {
+    private fun handleWheelAndBoard(tiles: List<WheelTile>, board: BoardState, w: Int, h: Int) {
         if (tiles.size < 3) {
-            // Possibly partial animation or popup partially covering wheel
-            shuffleCount++
-            if (shuffleCount <= 2) {
-                tapShuffle(w, h)
-            } else {
-                isBusy = false
-                scheduleNext(900)
-            }
+            isBusy = false
+            scheduleNext(800)
             return
         }
 
-        // Check if this is a NEW level (sorted letters changed)
         val sig = tiles.map { it.letter }.sorted().joinToString("")
-        if (sig != lastWheelSig) {
-            if (lastWheelSig.isNotEmpty() && triedWords.isNotEmpty()) levelsDone++
-            resetLevelState()
-            lastWheelSig = sig
+        val now = System.currentTimeMillis()
+
+        // 2-frame signature confirmation to avoid wiping progress on a 1-frame OCR flicker
+        if (currentWheelSig.isEmpty()) {
+            currentWheelSig = sig
+            resetSearchCounters()
+        } else if (sig != currentWheelSig) {
+            val isSameLen = sig.length == currentWheelSig.length
+            val diffCount = if (isSameLen) countMultisetDiff(sig, currentWheelSig) else abs(sig.length - currentWheelSig.length) + 1
+            if (sig == pendingSig) {
+                pendingSigCount++
+            } else {
+                pendingSig = sig
+                pendingSigCount = 1
+            }
+            if (pendingSigCount >= 2 || diffCount >= 2) {
+                currentWheelSig = sig
+                pendingSig = ""
+                pendingSigCount = 0
+                resetSearchCounters()
+            } else {
+                // Single-frame flicker — wait briefly and re-scan instead of repeating words!
+                isBusy = false
+                scheduleNext(450)
+                return
+            }
+        } else {
+            pendingSig = ""
+            pendingSigCount = 0
         }
 
-        val elapsed = System.currentTimeMillis() - levelStartMs
+        // Track empty box progress
+        if (board.emptyBoxCount > 0) {
+            if (lastEmptyBoxCount == -1 || board.emptyBoxCount < lastEmptyBoxCount) {
+                lastEmptyBoxCount = board.emptyBoxCount
+                lastProgressMs = now
+                // If a new word filled in, reset tier to 1 so common words matching remaining lengths run first
+                if (currentTier > 1 && !ignoreBoardFilter) currentTier = 1
+            }
+        }
 
-        // Tier 1 (Common 20k) -> Tier 2 (Full 172k)
+        val tried = getTriedSet(currentWheelSig)
+        val stallMs = now - lastProgressMs
+
+        // If board has 0 empty boxes and we already tried words, wait briefly for level-complete animation
+        if (board.emptyBoxCount == 0 && tried.isNotEmpty() && stallMs < 4000L) {
+            updateButton("■ DONE?")
+            isBusy = false
+            scheduleNext(800)
+            return
+        }
+
+        val useBoard = board.reliable && !ignoreBoardFilter
+        val allowedLens = if (useBoard) board.neededLengths else emptySet()
+        val slots = if (useBoard) board.slots else emptyList()
+        val lenTag = if (allowedLens.isNotEmpty()) allowedLens.sorted().joinToString(",") else "ALL"
+
+        // Tier 1 (Common 20k) -> Tier 2 (Full 172k) strictly filtered by board lengths & patterns
         while (currentTier <= 2) {
             val words = AnagramEngine.findWords(
                 tiles = tiles,
                 tier = currentTier,
-                minLen = 3,
-                maxLen = tiles.size,
-                alreadyTried = triedWords
+                allowedLengths = allowedLens,
+                slots = slots,
+                alreadyTried = tried
             )
             if (words.isNotEmpty()) {
-                val batch = words.take(18)
-                batch.forEach { triedWords.add(it.word) }
+                val batchSize = if (isFastMode()) 24 else 18
+                val batch = words.take(batchSize)
+                batch.forEach { tried.add(it.word) }
                 val tag = if (currentTier == 1) "C" else "F"
-                updateButton("■ $sig ($tag:${batch.size})")
+                updateButton("■ $currentWheelSig [$lenTag] $tag:${batch.size}")
                 executeWordPaths(batch, 0)
                 return
             }
             currentTier++
         }
 
-        // Recovery A: OCR 1-letter confusion swap (e.g. I<->L, O<->Q)
+        // Recovery A: OCR 1-letter confusion swap (without clearing triedWords!)
         if (!confusionTried) {
             confusionTried = true
-            val altWords = buildConfusionBatch(tiles)
+            val altWords = buildConfusionBatch(tiles, allowedLens, slots, tried)
             if (altWords.isNotEmpty()) {
-                altWords.forEach { triedWords.add(it.word) }
+                altWords.forEach { tried.add(it.word) }
                 updateButton("■ FIX (${altWords.size})")
                 executeWordPaths(altWords, 0)
                 return
             }
         }
 
-        // Recovery B: Tap Shuffle to re-read letters cleanly from new positions
-        if (shuffleCount < 2 && elapsed < 75_000L) {
-            shuffleCount++
-            triedWords.clear()
+        // Recovery B: If board filter was active, relax it once in case a box wasn't detected
+        if (board.reliable && !ignoreBoardFilter) {
+            ignoreBoardFilter = true
             currentTier = 1
             confusionTried = false
-            updateButton("■ SHUFFLE")
-            tapShuffle(w, h)
+            updateButton("■ ALL LEN")
+            isBusy = false
+            scheduleNext(250)
             return
         }
 
-        // Recovery C: Optional Hint tap (only if user enabled it)
-        if (autoHint() && elapsed < 85_000L) {
-            updateButton("■ HINT")
-            tap(w * 0.905f, h * 0.585f) {
+        // Recovery C: Tap Shuffle to re-read letters from new positions (NEVER clear triedWords!)
+        if (shuffleCount < 2) {
+            shuffleCount++
+            currentTier = 1
+            confusionTried = false
+            ignoreBoardFilter = false
+            updateButton("■ SHUFFLE")
+            tap(w * 0.095f, h * 0.585f) {
                 isBusy = false
-                scheduleNext(1200)
+                scheduleNext(950)
             }
             return
         }
 
-        // Recovery D: Hard stuck -> restart game if enabled
-        if (autoRestart()) {
+        // Recovery D: Optional Hint tap (only if user enabled it)
+        if (autoHint() && stallMs < 160_000L) {
+            updateButton("■ HINT")
+            tap(w * 0.905f, h * 0.585f) {
+                currentTier = 1
+                ignoreBoardFilter = false
+                isBusy = false
+                scheduleNext(1400)
+            }
+            return
+        }
+
+        // Recovery E: Only force-stop if user explicitly enabled it AND stuck with zero progress for 3+ minutes
+        if (autoRestart() && stallMs >= 180_000L) {
             updateButton("■ RESTART")
             closeAndReopenGame()
         } else {
-            resetLevelState()
+            // Stay calm, wait and check again (maybe a reward/popup is settling or user will tap hint)
+            updateButton("■ WAIT (${stallMs / 1000}s)")
             isBusy = false
-            scheduleNext(2000)
+            scheduleNext(2500)
         }
     }
 
-    private fun buildConfusionBatch(tiles: List<WheelTile>): List<WordPath> {
+    private fun countMultisetDiff(a: String, b: String): Int {
+        val ca = IntArray(26)
+        val cb = IntArray(26)
+        for (ch in a) if (ch in 'A'..'Z') ca[ch - 'A']++
+        for (ch in b) if (ch in 'A'..'Z') cb[ch - 'A']++
+        var diff = 0
+        for (i in 0..25) diff += abs(ca[i] - cb[i])
+        return diff / 2
+    }
+
+    private fun buildConfusionBatch(
+        tiles: List<WheelTile>,
+        allowedLens: Set<Int>,
+        slots: List<BoardSlot>,
+        tried: Set<String>
+    ): List<WordPath> {
         val swaps = mapOf(
             'I' to 'L', 'L' to 'I',
             'O' to 'Q', 'Q' to 'O',
             'C' to 'G', 'G' to 'C',
             'M' to 'W', 'W' to 'M',
-            'E' to 'F', 'F' to 'E'
+            'E' to 'F', 'F' to 'E',
+            'P' to 'R', 'R' to 'P',
+            'U' to 'V', 'V' to 'U'
         )
         val out = ArrayList<WordPath>()
-        val seen = HashSet<String>(triedWords)
+        val seen = HashSet<String>(tried)
         for (i in tiles.indices) {
             val alt = swaps[tiles[i].letter] ?: continue
             val mod = tiles.toMutableList()
             mod[i] = tiles[i].copy(letter = alt)
-            val hits = AnagramEngine.findWords(mod, tier = 1, alreadyTried = seen)
+            val hits = AnagramEngine.findWords(mod, tier = 1, allowedLengths = allowedLens, slots = slots, alreadyTried = seen)
             for (h in hits) {
                 if (seen.add(h.word)) out.add(h)
-                if (out.size >= 16) return out
+                if (out.size >= 18) return out
             }
         }
         return out
-    }
-
-    private fun tapShuffle(w: Int, h: Int) {
-        tap(w * 0.095f, h * 0.585f) {
-            isBusy = false
-            scheduleNext(900)
-        }
     }
 
     private fun executeWordPaths(paths: List<WordPath>, index: Int) {
         if (!isRunning) { isBusy = false; return }
         if (index >= paths.size) {
             isBusy = false
-            // Short pause so level-complete animation / popup settles
-            scheduleNext(if (isFastMode()) 750L else 1200L)
+            scheduleNext(if (isFastMode()) 650L else 1050L)
             return
         }
         val wp = paths[index]
         val fast = isFastMode()
-        val perHop = if (fast) 60L else 95L
-        val dur = (wp.tiles.size * perHop).coerceIn(if (fast) 160L else 240L, if (fast) 480L else 700L)
-        val gap = if (fast) 55L else 105L
+        val perHop = if (fast) 52L else 85L
+        val dur = (wp.tiles.size * perHop).coerceIn(if (fast) 140L else 220L, if (fast) 440L else 650L)
+        val gap = if (fast) 42L else 85L
 
         multiSwipe(wp.tiles, dur) {
             handler.postDelayed({ executeWordPaths(paths, index + 1) }, gap)
@@ -519,36 +645,44 @@ class BotAccessibilityService : AccessibilityService() {
                     return@addOnSuccessListener
                 }
 
-                // 3. Escalating recovery on unknown popup / splash / ad
+                // 3. Patient escalating recovery on unknown popup / splash / ad
                 nonWheelTries++
-                when (nonWheelTries) {
-                    1, 2 -> {
+                when {
+                    nonWheelTries in 1..3 -> {
                         updateButton("■ WAIT...")
                         isBusy = false
-                        scheduleNext(1200)
+                        scheduleNext(1400)
                     }
-                    3, 5 -> {
+                    nonWheelTries == 4 || nonWheelTries == 7 || nonWheelTries == 10 -> {
                         updateButton("■ BACK")
                         performGlobalAction(GLOBAL_ACTION_BACK)
                         isBusy = false
-                        scheduleNext(1300)
+                        scheduleNext(1500)
                     }
-                    4 -> {
+                    nonWheelTries == 5 || nonWheelTries == 8 -> {
                         // Common popup top-right X (avoiding top status bar & settings gear)
                         updateButton("■ TAP X")
                         tap(w * 0.88f, h * 0.16f) {
                             isBusy = false
-                            scheduleNext(1200)
+                            scheduleNext(1500)
                         }
                     }
-                    else -> {
-                        nonWheelTries = 0
-                        if (autoRestart()) {
-                            closeAndReopenGame()
-                        } else {
+                    nonWheelTries == 6 || nonWheelTries == 9 -> {
+                        // Tap center-top or slightly lower-right X used by some dialogs
+                        updateButton("■ TAP X2")
+                        tap(w * 0.84f, h * 0.24f) {
                             isBusy = false
-                            scheduleNext(2000)
+                            scheduleNext(1500)
                         }
+                    }
+                    nonWheelTries >= 14 && autoRestart() -> {
+                        nonWheelTries = 0
+                        closeAndReopenGame()
+                    }
+                    else -> {
+                        updateButton("■ POPUP?")
+                        isBusy = false
+                        scheduleNext(2000)
                     }
                 }
             }
@@ -606,7 +740,11 @@ class BotAccessibilityService : AccessibilityService() {
     }
 
     private fun finishRestart() {
-        resetLevelState()
+        triedBySig.clear()
+        currentWheelSig = ""
+        pendingSig = ""
+        pendingSigCount = 0
+        resetSearchCounters()
         launchTargetGame()
         handler.postDelayed({
             isRestarting = false

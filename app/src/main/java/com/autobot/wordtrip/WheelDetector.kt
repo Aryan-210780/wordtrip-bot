@@ -84,9 +84,29 @@ object WheelDetector {
         val defaultCy = h * 0.73f
         val defaultR = w * 0.30f
 
-        if (count < (sw * sh * 0.025).toInt()) {
-            // Possibly a dark/popup screen, not the wheel
-            return null
+        if (count < (sw * sh * 0.020).toInt()) {
+            // Relaxed pass for tinted/darker wheel themes
+            sumX = 0.0; sumY = 0.0; count = 0
+            minX = xEnd; maxX = xStart; minY = yEnd; maxY = yStart
+            for (y in yStart until yEnd) {
+                val rowOff = y * sw
+                for (x in xStart until xEnd) {
+                    val p = pixels[rowOff + x]
+                    val r = (p shr 16) and 0xFF
+                    val g = (p shr 8) and 0xFF
+                    val b = p and 0xFF
+                    val lum = (0.299 * r + 0.587 * g + 0.114 * b).toInt()
+                    val sat = max(r, max(g, b)) - min(r, min(g, b))
+                    if (lum > 140 && sat < 65) {
+                        sumX += x; sumY += y; count++
+                        if (x < minX) minX = x
+                        if (x > maxX) maxX = x
+                        if (y < minY) minY = y
+                        if (y > maxY) maxY = y
+                    }
+                }
+            }
+            if (count < (sw * sh * 0.020).toInt()) return null
         }
 
         val cxS = (sumX / count).toFloat()
@@ -257,7 +277,20 @@ object WheelDetector {
             }
         }
 
-        // Merge accidental split components (very rare, e.g. thin stroke break)
+        // Filter stray background noise using median letter height & ring radius consistency
+        if (blobs.size >= 3) {
+            val hs = blobs.map { it.box.height() }.sorted()
+            val medH = hs[hs.size / 2].toFloat()
+            val dists = blobs.map { hypot((it.cx - wheel.cx).toDouble(), (it.cy - wheel.cy).toDouble()).toFloat() }.sorted()
+            val medD = dists[dists.size / 2]
+            val filtered = blobs.filter { b ->
+                val d = hypot((b.cx - wheel.cx).toDouble(), (b.cy - wheel.cy).toDouble()).toFloat()
+                b.box.height() in (medH * 0.65f)..(medH * 1.38f) && d in (medD * 0.62f)..(medD * 1.38f)
+            }
+            if (filtered.size >= 3) {
+                return filtered.sortedBy { it.angle }
+            }
+        }
         blobs.sortBy { it.angle }
         return blobs
     }
