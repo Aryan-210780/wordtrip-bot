@@ -60,6 +60,8 @@ class BotAccessibilityService : AccessibilityService() {
 
     // Level & anti-repeat state
     private var currentWheelSig = ""
+    private var currentWheel: WheelInfo? = null
+    private var currentAllTiles: List<WheelTile> = emptyList()
     private var pendingSig = ""
     private var pendingSigCount = 0
     private val triedBySig = LinkedHashMap<String, HashSet<String>>() // LRU up to 8 signatures
@@ -399,7 +401,11 @@ class BotAccessibilityService : AccessibilityService() {
                             val board = BoardScanner.scanBoard(bmp, wheel, upperText, yStart)
                             if (!bmp.isRecycled) bmp.recycle()
                             handler.post {
-                                if (isRunning) handleWheelAndBoard(wheelTiles, blobs.size, board, w, h)
+                                if (isRunning) {
+                            currentWheel = wheel
+                            currentAllTiles = wheelTiles
+                            handleWheelAndBoard(wheelTiles, blobs.size, board, w, h)
+                        }
                                 else isBusy = false
                             }
                         } catch (_: Throwable) {
@@ -711,15 +717,26 @@ class BotAccessibilityService : AccessibilityService() {
         if (!isRunning) { isBusy = false; return }
         lastBusyMs = System.currentTimeMillis()
         if (index >= paths.size) {
-            markIdle(if (isFastMode()) 750L else 1100L)
+            markIdle(if (isFastMode()) 800L else 1150L)
             return
         }
         val wp = paths[index]
         val fast = isFastMode()
-        // Reliable Unity/60Hz swipe speed (95ms/letter fast, 135ms/letter safe)
-        val perHop = if (fast) 95L else 135L
-        val dur = (wp.tiles.size * perHop).coerceIn(if (fast) 260L else 360L, if (fast) 780L else 1050L)
-        val gap = if (fast) 85L else 130L
+
+        // Compute distance-scaled duration + per-letter dwell time for Unity 60Hz precision
+        var totalDist = 0.0
+        for (i in 1 until wp.tiles.size) {
+            totalDist += hypot(
+                (wp.tiles[i].x - wp.tiles[i - 1].x).toDouble(),
+                (wp.tiles[i].y - wp.tiles[i - 1].y).toDouble()
+            )
+        }
+        val dwellPerTile = if (fast) 55.0 else 85.0
+        val msPerPx = if (fast) 0.16 else 0.24
+        val dur = (wp.tiles.size * dwellPerTile + totalDist * msPerPx)
+            .toLong()
+            .coerceIn(if (fast) 280L else 400L, if (fast) 980L else 1350L)
+        val gap = if (fast) 115L else 165L
 
         updateButton("■ ${wp.word} (${index + 1}/${paths.size})")
         multiSwipe(wp.tiles, dur) { ok ->
@@ -728,14 +745,56 @@ class BotAccessibilityService : AccessibilityService() {
         }
     }
 
+    /**
+     * Precision multi-point swipe:
+     * 1. Adds a tiny 5px micro-dwell diamond at each tile center so Android's uniform
+     *    arc-length Path sampling spends extra ms inside every letter's hitbox.
+     * 2. Curves slightly inward toward wheel center via quadTo if a segment passes too close
+     *    to an unselected letter tile.
+     */
     private fun multiSwipe(tiles: List<WheelTile>, durationMs: Long, onDone: (Boolean) -> Unit) {
         if (tiles.size < 2) { onDone(false); return }
+        val wheel = currentWheel
+        val allTiles = currentAllTiles
+        val avoidRadius = if (wheel != null) (wheel.radius * 0.30f).coerceIn(28f, 68f) else 42f
+        val d = 5f // micro-dwell diamond radius in px (well inside ~60px letter hitbox)
+
+        fun addDwell(path: Path, x: Float, y: Float) {
+            path.lineTo(x + d, y)
+            path.lineTo(x, y + d)
+            path.lineTo(x - d, y)
+            path.lineTo(x, y)
+        }
+
         val path = Path().apply {
-            moveTo(tiles[0].x, tiles[0].y)
+            val t0 = tiles[0]
+            moveTo(t0.x, t0.y)
+            addDwell(this, t0.x, t0.y)
+
             for (i in 1 until tiles.size) {
-                lineTo(tiles[i].x, tiles[i].y)
+                val a = tiles[i - 1]
+                val b = tiles[i]
+
+                // Check if segment A->B passes dangerously close to any unselected tile
+                val hitsOther = allTiles.any { c ->
+                    c.id != a.id && c.id != b.id &&
+                        pointToSegmentDist(c.x, c.y, a.x, a.y, b.x, b.y) < avoidRadius
+                }
+
+                if (hitsOther && wheel != null) {
+                    val mx = (a.x + b.x) * 0.5f
+                    val my = (a.y + b.y) * 0.5f
+                    // Pull control point 42% toward wheel center to cleanly dodge the obstacle letter
+                    val ctrlX = mx + (wheel.cx - mx) * 0.42f
+                    val ctrlY = my + (wheel.cy - my) * 0.42f
+                    quadTo(ctrlX, ctrlY, b.x, b.y)
+                } else {
+                    lineTo(b.x, b.y)
+                }
+                addDwell(this, b.x, b.y)
             }
         }
+
         val gesture = GestureDescription.Builder()
             .addStroke(GestureDescription.StrokeDescription(path, 0, durationMs))
             .build()
@@ -750,6 +809,17 @@ class BotAccessibilityService : AccessibilityService() {
         if (!dispatched) {
             onDone(false)
         }
+    }
+
+    private fun pointToSegmentDist(px: Float, py: Float, x1: Float, y1: Float, x2: Float, y2: Float): Float {
+        val dx = x2 - x1
+        val dy = y2 - y1
+        val lenSq = dx * dx + dy * dy
+        if (lenSq < 1f) return hypot((px - x1).toDouble(), (py - y1).toDouble()).toFloat()
+        val t = (((px - x1) * dx + (py - y1) * dy) / lenSq).coerceIn(0f, 1f)
+        val projX = x1 + t * dx
+        val projY = y1 + t * dy
+        return hypot((px - projX).toDouble(), (py - projY).toDouble()).toFloat()
     }
 
     private fun tap(x: Float, y: Float, onDone: () -> Unit) {
@@ -776,6 +846,17 @@ class BotAccessibilityService : AccessibilityService() {
             nonWheelTries = 0
             updateButton("■ CLOSE X")
             tap(nodeBtn.x, nodeBtn.y) { markIdle(1000) }
+            return
+        }
+
+        val mapBtn = if (nonWheelTries >= 1) {
+            try { PopupKiller.findActiveMapNode(bmp, w, h) } catch (_: Throwable) { null }
+        } else null
+        if (mapBtn != null) {
+            if (!bmp.isRecycled) bmp.recycle()
+            nonWheelTries = 0
+            updateButton("■ MAP LVL")
+            tap(mapBtn.x, mapBtn.y) { markIdle(1600) }
             return
         }
 

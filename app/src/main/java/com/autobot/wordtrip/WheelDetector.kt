@@ -259,8 +259,8 @@ object WheelDetector {
                 val aspect = bw.toFloat() / bh.toFloat()
                 // Letters have reasonable height and aspect ratio (I is thin ~0.2, W is wide ~1.6)
                 if (bh >= (sh * 0.07f).toInt() && bh <= (sh * 0.36f).toInt() && aspect in 0.14f..1.8f) {
-                    val absCx = x0 + (sx / area).toFloat() / scale
-                    val absCy = y0 + (sy / area).toFloat() / scale
+                    val absCx = x0 + (bMinX + bMaxX + 1) * 0.5f / scale
+                    val absCy = y0 + (bMinY + bMaxY + 1) * 0.5f / scale
                     val dist = hypot((absCx - wheel.cx).toDouble(), (absCy - wheel.cy).toDouble()).toFloat()
                     // Must sit in the wheel letter ring
                     if (dist >= r * 0.18f && dist <= r * 0.88f) {
@@ -276,6 +276,16 @@ object WheelDetector {
                 }
             }
         }
+
+        // Deduplicate accidental split strokes (e.g. broken letter parts closer than 22% of wheel radius)
+        val merged = ArrayList<LetterBlob>(blobs.size)
+        val minSep = r * 0.22f
+        for (b in blobs.sortedByDescending { it.area }) {
+            val tooClose = merged.any { hypot((it.cx - b.cx).toDouble(), (it.cy - b.cy).toDouble()).toFloat() < minSep }
+            if (!tooClose) merged.add(b)
+        }
+        blobs.clear()
+        blobs.addAll(merged)
 
         // Filter stray background noise using median letter height & ring radius consistency
         if (blobs.size >= 3) {

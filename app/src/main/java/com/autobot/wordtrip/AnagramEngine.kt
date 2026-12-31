@@ -4,6 +4,7 @@ import android.content.Context
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import kotlin.concurrent.thread
+import kotlin.math.hypot
 
 data class WheelTile(
     val id: Int,
@@ -21,6 +22,14 @@ data class WordPath(
 object AnagramEngine {
     private var commonByLen: Array<ArrayList<String>> = Array(11) { ArrayList() }
     private var fullByLen: Array<ArrayList<String>> = Array(11) { ArrayList() }
+
+    private val COMMON_2_LETTER = listOf(
+        "AM", "AN", "AS", "AT", "BE", "BY", "DO", "GO", "HE", "HI",
+        "IF", "IN", "IS", "IT", "ME", "MY", "NO", "OF", "OH", "OK",
+        "ON", "OR", "OX", "SO", "TO", "UP", "US", "WE", "AD", "AH",
+        "AX", "EX", "HA", "HO", "ID", "LA", "LO", "MA", "OW", "PA",
+        "PI", "UH", "UM", "YA", "YE", "YO"
+    )
 
     @Volatile
     var isLoaded: Boolean = false
@@ -43,11 +52,15 @@ object AnagramEngine {
                 val fBuckets = Array(11) { ArrayList<String>(24000) }
                 val commonSet = HashSet<String>(22000)
 
+                for (w2 in COMMON_2_LETTER) {
+                    if (commonSet.add(w2)) cBuckets[2].add(w2)
+                }
+
                 try {
                     appCtx.assets.open("common.txt").use { ins ->
                         BufferedReader(InputStreamReader(ins)).forEachLine { raw ->
                             val w = raw.trim()
-                            if (w.length in 3..10 && commonSet.add(w)) {
+                            if (w.length in 2..10 && commonSet.add(w)) {
                                 cBuckets[w.length].add(w)
                             }
                         }
@@ -60,7 +73,7 @@ object AnagramEngine {
                     appCtx.assets.open("words.txt").use { ins ->
                         BufferedReader(InputStreamReader(ins)).forEachLine { raw ->
                             val w = raw.trim()
-                            if (w.length in 3..10 && w !in commonSet) {
+                            if (w.length in 2..10 && w !in commonSet) {
                                 fBuckets[w.length].add(w)
                                 count++
                             }
@@ -79,11 +92,6 @@ object AnagramEngine {
         }
     }
 
-    /**
-     * Generates valid words from wheel tiles strictly matching [allowedLengths] (when non-empty).
-     * If [slots] provide revealed-letter patterns (e.g. "P??Y"), strictly matches those when all open
-     * slots of that length have known letters, and prioritizes pattern matches first.
-     */
     fun findWords(
         tiles: List<WheelTile>,
         tier: Int,
@@ -91,7 +99,7 @@ object AnagramEngine {
         slots: List<BoardSlot> = emptyList(),
         alreadyTried: Set<String> = emptySet()
     ): List<WordPath> {
-        if (!isLoaded || tiles.size < 3) return emptyList()
+        if (!isLoaded || tiles.size < 2) return emptyList()
         val avail = IntArray(26)
         for (t in tiles) {
             val idx = t.letter - 'A'
@@ -100,9 +108,11 @@ object AnagramEngine {
 
         val maxTileLen = tiles.size.coerceAtMost(10)
         val lengthsToScan = if (allowedLengths.isNotEmpty()) {
-            allowedLengths.filter { it in 3..maxTileLen }.sortedDescending()
+            allowedLengths.filter { it in 2..maxTileLen }.sortedDescending()
         } else {
-            (maxTileLen downTo 3).toList()
+            // Without board filter, skip 2-letter spam when wheel has >= 5 letters
+            val minL = if (tiles.size <= 4) 2 else 3
+            (maxTileLen downTo minL).toList()
         }
 
         val buckets = if (tier == 1) commonByLen else fullByLen
@@ -161,20 +171,35 @@ object AnagramEngine {
         return true
     }
 
+    /**
+     * Maps word letters to wheel tiles using greedy nearest-neighbor for duplicate letters
+     * so swipe paths are shorter and cleaner (fewer accidental crossings).
+     */
     private fun mapWordToTiles(word: String, tiles: List<WheelTile>): List<WheelTile>? {
         val used = BooleanArray(tiles.size)
         val res = ArrayList<WheelTile>(word.length)
+        var prev: WheelTile? = null
         for (ch in word) {
-            var foundIdx = -1
+            var bestIdx = -1
+            var bestDist = Double.MAX_VALUE
             for (i in tiles.indices) {
                 if (!used[i] && tiles[i].letter == ch) {
-                    foundIdx = i
-                    break
+                    if (prev == null) {
+                        bestIdx = i
+                        break
+                    }
+                    val d = hypot((tiles[i].x - prev.x).toDouble(), (tiles[i].y - prev.y).toDouble())
+                    if (d < bestDist) {
+                        bestDist = d
+                        bestIdx = i
+                    }
                 }
             }
-            if (foundIdx == -1) return null
-            used[foundIdx] = true
-            res.add(tiles[foundIdx])
+            if (bestIdx == -1) return null
+            used[bestIdx] = true
+            val chosen = tiles[bestIdx]
+            res.add(chosen)
+            prev = chosen
         }
         return res
     }

@@ -22,7 +22,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginBottom="14dp"
-            android:text="v2.1 • Rock-Solid • Fallback OCR &amp; Watchdog"
+            android:text="v3.0 • Pro Precision • Dwell Swipe &amp; Map Auto-Tap"
             android:textColor="#475569"
             android:textSize="12sp" />
 

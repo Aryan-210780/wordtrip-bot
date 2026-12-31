@@ -183,7 +183,7 @@ object BoardScanner {
             var run = ArrayList<RowCell>()
             fun flushRun(rList: List<RowCell>) {
                 val emptyCnt = rList.count { it.ch == '?' }
-                if (emptyCnt > 0 && rList.size in 3..10) {
+                if (emptyCnt > 0 && rList.size in 2..10) {
                     val pat = rList.map { it.ch }.joinToString("")
                     val avgY = rList.map { it.cy }.average().toFloat()
                     slots.add(BoardSlot(rList.size, pat, emptyCnt, avgY))
@@ -281,7 +281,7 @@ object BoardScanner {
             if (bw in minDim..maxDim && bh in minDim..maxDim) {
                 val aspect = bw.toFloat() / bh.toFloat()
                 val fill = area.toFloat() / (bw * bh).toFloat()
-                if (aspect in 0.68f..1.45f && fill >= 0.72f) {
+                if (aspect in 0.68f..1.45f && fill >= 0.55f) {
                     out.add(
                         EmptyBox(
                             cx = (minX + maxX + 1) * 0.5f / scale,
